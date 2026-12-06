@@ -11,9 +11,13 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ORIGIN = 'https://api.qishui.com'
 const VIRTUAL_URL = `${ORIGIN}/__soda_verify__`
+const REACT_URL = `${ORIGIN}/__soda_react__.js`
+const REACT_DOM_URL = `${ORIGIN}/__soda_react_dom__.js`
 const PASSPORT_UA = 'LunaPC/3.0.0(290101097)'
 
 async function readStdin() {
@@ -102,8 +106,8 @@ function buildHtml(cfg) {
     <div id="status">正在加载字节官方验证组件...</div>
   </div>
   <div id="uc-second-verify"></div>
-  <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="${REACT_URL}"></script>
+  <script src="${REACT_DOM_URL}"></script>
   <script>
     (async () => {
       const cfg = ${safePayload};
@@ -268,6 +272,8 @@ async function main() {
   }
 
   const htmlBase64 = Buffer.from(buildHtml(cfg), 'utf8').toString('base64')
+  const reactBase64 = fs.readFileSync(path.join(__dirname, 'vendor', 'react.production.min.js')).toString('base64')
+  const reactDomBase64 = fs.readFileSync(path.join(__dirname, 'vendor', 'react-dom.production.min.js')).toString('base64')
 
   ws.addEventListener('message', async (ev) => {
     const msg = JSON.parse(String(ev.data))
@@ -287,6 +293,20 @@ async function main() {
           responseCode: 200,
           responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
           body: htmlBase64,
+        }).catch(() => {})
+      } else if (request.url === REACT_URL) {
+        await sendCdp('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'application/javascript; charset=utf-8' }],
+          body: reactBase64,
+        }).catch(() => {})
+      } else if (request.url === REACT_DOM_URL) {
+        await sendCdp('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'application/javascript; charset=utf-8' }],
+          body: reactDomBase64,
         }).catch(() => {})
       } else {
         await sendCdp('Fetch.continueRequest', { requestId }).catch(() => {})
@@ -325,7 +345,11 @@ async function main() {
   }
 
   await sendCdp('Fetch.enable', {
-    patterns: [{ urlPattern: `${VIRTUAL_URL}*`, requestStage: 'Request' }],
+    patterns: [
+      { urlPattern: `${VIRTUAL_URL}*`, requestStage: 'Request' },
+      { urlPattern: REACT_URL, requestStage: 'Request' },
+      { urlPattern: REACT_DOM_URL, requestStage: 'Request' },
+    ],
   })
 
   await sendCdp('Page.navigate', { url: VIRTUAL_URL })
