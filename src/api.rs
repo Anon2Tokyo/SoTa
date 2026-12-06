@@ -85,7 +85,8 @@ pub struct SodaClient {
 impl SodaClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()?;
         Ok(Self { http })
     }
@@ -811,15 +812,20 @@ impl SodaClient {
             .unwrap_or("");
         let play_auth = best.get("PlayAuth").and_then(|v| v.as_str()).unwrap_or("");
 
-        let raw_bytes = self
-            .http
-            .get(play_url)
-            .send()
-            .await
-            .context("下载音频流失败")?
-            .bytes()
-            .await?
-            .to_vec();
+        let backup_url = best.get("BackupPlayUrl").and_then(|v| v.as_str());
+
+        let raw_bytes = match self.download_bytes(play_url).await {
+            Ok(b) => b,
+            Err(first_err) => {
+                if let Some(bk) = backup_url.filter(|u| *u != play_url) {
+                    self.download_bytes(bk)
+                        .await
+                        .with_context(|| format!("主链({})与备链均下载失败", first_err))?
+                } else {
+                    return Err(first_err).context("下载音频流失败");
+                }
+            }
+        };
 
         let (final_bytes, fmt_tag, file_ext) =
             if enc_method.eq_ignore_ascii_case("cenc-aes-ctr") && !play_auth.is_empty() {
@@ -851,6 +857,11 @@ impl SodaClient {
             is_preview,
             lyrics,
         })
+    }
+
+    async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
     }
 
     async fn fetch_h5_seo_track(&self, track_id: &str) -> Result<Value> {
