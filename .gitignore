@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# User credentials & local config (NEVER commit your Cookie!)
+soda-tui.json
+
+# Downloaded audio files
+/downloads/
+*.m4a
+*.flac
+*.mp3
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
