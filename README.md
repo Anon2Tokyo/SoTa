@@ -26,11 +26,24 @@ English | [简体中文](./README_ZH.md)
 ## Prerequisites
 
 - **Windows 10 / 11**
-- **Rust** (1.75+) & **Cargo**
+- **Rust** (1.75+) & **Cargo** (only needed if building from source)
 - **Node.js** (18+) — invoked transiently only when signing API requests (0 MB resident memory during playback)
-- **Official SodaMusic desktop client installed locally** — does **not** need to be running; SoTa only loads its local `bdms.node` signer on demand. No proprietary binaries are bundled in this repository.
+- **Local SodaMusic signing module** — either keep the official SodaMusic desktop client installed (does **not** need to run; auto-detected via Registry), **or** run `.\scripts\setup-signer.cmd` to extract only the ~7 MB signing files (`bdms.node` + `metasecml.dll`) into `runtime/`. No proprietary binaries are bundled in this repository.
 
 ## Quick Start
+
+### Option 1: Prebuilt Binary (Recommended)
+
+Download `SoTa-windows-x64.zip` from [GitHub Releases](https://github.com/Anon2Tokyo/SoTa/releases), extract it, and run:
+
+```powershell
+# Optional: extract minimal ~7 MB runtime/ if SodaMusic is not installed (or to uninstall it afterward)
+.\scripts\setup-signer.cmd
+
+.\sota.exe
+```
+
+### Option 2: Build from Source
 
 ```powershell
 git clone https://github.com/Anon2Tokyo/SoTa.git

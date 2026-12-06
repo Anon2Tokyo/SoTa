@@ -36,7 +36,8 @@ impl AppConfig {
         let path = Self::config_path();
         let mut cfg = if path.exists() {
             let text = fs::read_to_string(&path)?;
-            serde_json::from_str::<Self>(&text).unwrap_or_else(|_| Self::new_default())
+            let clean = text.trim_start_matches('\u{feff}');
+            serde_json::from_str::<Self>(clean).unwrap_or_else(|_| Self::new_default())
         } else {
             let c = Self::new_default();
             let _ = c.save();

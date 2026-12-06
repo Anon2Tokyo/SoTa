@@ -26,11 +26,24 @@
 ## 环境要求
 
 - **Windows 10 / 11**
-- **Rust**（1.75+）与 **Cargo**
+- **Rust**（1.75+）与 **Cargo**（仅从源码编译时需要）
 - **Node.js**（18+）— 仅在需要对 API 请求签名时按需调用，用完即退（听歌时 0 MB 驻留）
-- **本地已安装官方汽水音乐桌面端** — **无需启动**，SoTa 仅按需读取其本地的 `bdms.node` 签名模块。本仓库不分发任何官方专有二进制文件。
+- **本地汽水音乐签名组件** — 两种方式任选：已安装官方汽水音乐桌面端（**无需启动**，自动通过注册表探测），**或**运行 `.\scripts\setup-signer.cmd` 仅提取约 7 MB 签名文件（`bdms.node` + `metasecml.dll`）至 `runtime/`。本仓库不分发任何官方专有二进制文件。
 
 ## 快速开始
+
+### 方式一：直接下载预编译包（推荐）
+
+前往 [GitHub Releases](https://github.com/Anon2Tokyo/SoTa/releases) 下载 `SoTa-windows-x64.zip`，解压后直接运行：
+
+```powershell
+# 可选：若未安装官方客户端（或想提取后卸载官方端），运行辅助脚本提取 ~7 MB 最小签名依赖
+.\scripts\setup-signer.cmd
+
+.\sota.exe
+```
+
+### 方式二：从源码编译
 
 ```powershell
 git clone https://github.com/Anon2Tokyo/SoTa.git

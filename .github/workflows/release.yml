@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $pkgName = "SoTa-windows-x64"
+          $stageDir = Join-Path $PWD "dist\$pkgName"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          Copy-Item "target\release\sota.exe" "$stageDir\sota.exe"
+          Copy-Item "bridge" "$stageDir\bridge" -Recurse
+          Copy-Item "scripts" "$stageDir\scripts" -Recurse
+          Copy-Item "README.md", "README_ZH.md", "LICENSE" "$stageDir\"
+
+          $zipPath = Join-Path $PWD "dist\$pkgName.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkgName.zip" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding Ascii
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/SoTa-windows-x64.zip
+            dist/SHA256SUMS.txt

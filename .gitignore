@@ -6,7 +6,8 @@
 sota.json
 soda-tui.json
 
-# Proprietary native binaries (NEVER commit!)
+# Proprietary native binaries & local extracted runtime (NEVER commit!)
+/runtime/
 *.node
 *.dll
 
