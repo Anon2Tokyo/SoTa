@@ -4,10 +4,11 @@ mod decrypt;
 mod lyrics;
 mod player;
 mod signer;
+mod stream;
 mod ui;
 
 use anyhow::Result;
-use api::{PlayableAudio, Playlist, QrPollState, QrSession, SodaClient, Track, UserProfile};
+use api::{Playlist, QrPollState, QrSession, SodaClient, StreamSpec, Track, UserProfile};
 use config::AppConfig;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -35,7 +36,8 @@ enum BgMsg {
     RadioResult(bool, Result<Vec<Track>, String>), // (append, tracks)
     PlaylistsResult(Result<Vec<Playlist>, String>),
     PlaylistTracksResult(String, Result<Vec<Track>, String>),
-    AudioReady(Track, Result<PlayableAudio, String>),
+    AudioReady(Track, Result<StreamSpec, String>),
+    DownloadDone(Result<PathBuf, String>),
     FavoriteResult(String, bool, Result<(), String>),
     QrStarted(Result<QrSession, String>),
     QrPolled(Result<QrPollState, String>),
@@ -60,18 +62,26 @@ async fn main() -> Result<()> {
             println!("[smoke-test] Fetching radio feed seeded by: {}", first.name);
             let radio = client.fetch_radio_tracks(&cfg, &first.id).await?;
             println!("[smoke-test] Radio returned {} recommended tracks", radio.len());
-            println!("[smoke-test] Fetching stream for: {}", first.name);
-            let audio = client.fetch_track_audio(&cfg, first).await?;
+            println!("[smoke-test] Streaming first chunk for: {}", first.name);
+            let t0 = Instant::now();
+            let spec = client.fetch_track_stream(&cfg, first).await?;
+            let rt_handle = tokio::runtime::Handle::current();
+            let (ch, sr, samples) = tokio::task::spawn_blocking({
+                let s = spec.clone();
+                move || player::verify_stream(rt_handle, &s)
+            })
+            .await??;
             println!(
-                "[smoke-test] OK! {} (.{}) | {} bytes | {:.1}s | {} lyric lines",
-                audio.quality_label,
-                audio.file_ext,
-                audio.bytes.len(),
-                audio.duration_secs,
-                audio.lyrics.len()
+                "[smoke-test] STREAM OK in {:.2}s! {} (.{}) | {:.1}s | {} lyric lines | {}ch @ {}Hz ({} samples)",
+                t0.elapsed().as_secs_f64(),
+                spec.quality_label,
+                spec.file_ext,
+                spec.duration_secs,
+                spec.lyrics.len(),
+                ch,
+                sr,
+                samples
             );
-            let (ch, sr, samples) = player::verify_decode(audio.bytes, &audio.file_ext)?;
-            println!("[smoke-test] Decode OK! {}ch @ {}Hz (first packet {} samples)", ch, sr, samples);
         }
         println!("[smoke-test] Testing QR login endpoint...");
         let qr = client.start_qr_login(&cfg).await?;
@@ -80,7 +90,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let player = AudioPlayer::spawn(cfg.volume);
+    let player = AudioPlayer::spawn(tokio::runtime::Handle::current(), cfg.volume);
 
     // Ensure terminal is always restored even on unexpected panic
     let orig_hook = std::panic::take_hook();
@@ -136,7 +146,7 @@ async fn run_app(
 
     let mut now_playing: Option<Track> = None;
     let mut now_playing_index: Option<usize> = None;
-    let mut current_audio: Option<PlayableAudio> = None;
+    let mut current_stream: Option<StreamSpec> = None;
     let mut quality_label = String::new();
     let mut lyrics: Vec<LyricLine> = Vec::new();
 
@@ -213,18 +223,15 @@ async fn run_app(
                 BgMsg::PlaylistTracksResult(_, Err(e)) => {
                     status_msg = format!("加载歌单曲目失败: {}", e);
                 }
-                BgMsg::AudioReady(track, Ok(audio)) => {
-                    quality_label = audio.quality_label.clone();
-                    lyrics = audio.lyrics.clone();
+                BgMsg::AudioReady(track, Ok(spec)) => {
+                    quality_label = spec.quality_label.clone();
+                    lyrics = spec.lyrics.clone();
                     now_playing = Some(track.clone());
                     auto_advanced = false;
-                    let play_bytes = audio.bytes.clone();
-                    let file_ext = audio.file_ext.clone();
-                    let dur = audio.duration_secs;
-                    current_audio = Some(audio);
-                    match player.play(play_bytes, file_ext, dur) {
+                    current_stream = Some(spec.clone());
+                    match player.play_stream(spec) {
                         Ok(()) => {
-                            status_msg = format!("正在播放: {} [{}]", track.name, quality_label);
+                            status_msg = format!("流式播放: {} [{}]", track.name, quality_label);
                         }
                         Err(e) => {
                             status_msg = format!("播放失败: {}", e);
@@ -233,6 +240,12 @@ async fn run_app(
                 }
                 BgMsg::AudioReady(track, Err(e)) => {
                     status_msg = format!("「{}」取流失败: {}", track.name, e);
+                }
+                BgMsg::DownloadDone(Ok(path)) => {
+                    status_msg = format!("已下载保存: {}", path.display());
+                }
+                BgMsg::DownloadDone(Err(e)) => {
+                    status_msg = format!("下载失败: {}", e);
                 }
                 BgMsg::FavoriteResult(track_id, liked, Ok(())) => {
                     for t in &mut tracks {
@@ -616,15 +629,19 @@ async fn run_app(
                             }
                         }
                         KeyCode::Char('d') => {
-                            if let (Some(track), Some(audio)) = (now_playing.as_ref(), current_audio.as_ref()) {
-                                match save_audio_to_disk(track, audio) {
-                                    Ok(path) => {
-                                        status_msg = format!("已下载保存: {}", path.display());
+                            if let (Some(track), Some(spec)) = (now_playing.clone(), current_stream.clone()) {
+                                status_msg = format!("后台下载「{}」中...", track.name);
+                                let c = client.clone();
+                                let tx = bg_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = async {
+                                        let (bytes, ext) = c.download_full_audio(&spec).await?;
+                                        save_bytes_to_disk(&track, &bytes, &ext)
                                     }
-                                    Err(e) => {
-                                        status_msg = format!("保存失败: {}", e);
-                                    }
-                                }
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                    let _ = tx.send(BgMsg::DownloadDone(res));
+                                });
                             } else {
                                 status_msg = "当前没有正在播放的歌曲可下载".to_string();
                             }
@@ -769,18 +786,18 @@ fn spawn_play(
     let cfg_clone = cfg.clone();
     let tx = bg_tx.clone();
     tokio::spawn(async move {
-        let r = c.fetch_track_audio(&cfg_clone, &track).await.map_err(|e| e.to_string());
+        let r = c.fetch_track_stream(&cfg_clone, &track).await.map_err(|e| e.to_string());
         let _ = tx.send(BgMsg::AudioReady(track, r));
     });
 }
 
-fn save_audio_to_disk(track: &Track, audio: &PlayableAudio) -> Result<PathBuf> {
+fn save_bytes_to_disk(track: &Track, bytes: &[u8], file_ext: &str) -> Result<PathBuf> {
     let dir = PathBuf::from("downloads");
     fs::create_dir_all(&dir)?;
     let artist = sanitize_filename(&track.artist);
     let name = sanitize_filename(&track.name);
-    let path = dir.join(format!("{} - {}.{}", artist, name, audio.file_ext));
-    fs::write(&path, &audio.bytes)?;
+    let path = dir.join(format!("{} - {}.{}", artist, name, file_ext));
+    fs::write(&path, bytes)?;
     Ok(path)
 }
 

@@ -257,6 +257,68 @@ fn parse_boxes(data: &[u8], start: usize, end: usize, meta: &mut Mp4TrackMeta) -
     Ok(())
 }
 
+pub struct Mp4CencMeta {
+    pub sample_positions: Vec<(u64, usize)>,
+    pub ivs: Vec<[u8; 16]>,
+    pub flac_meta: Vec<u8>,
+    pub stsd_rel_range: Option<(usize, usize)>,
+    pub format: DecryptedFormat,
+}
+
+/// Parses CENC sample offsets, IVs, and codec metadata from a `moov` box slice.
+pub fn parse_mp4_cenc_meta(moov_bytes: &[u8], _moov_file_offset: u64) -> Result<Mp4CencMeta> {
+    let mut meta = Mp4TrackMeta::default();
+    parse_boxes(moov_bytes, 0, moov_bytes.len(), &mut meta)?;
+
+    if meta.sample_sizes.is_empty() || meta.ivs.is_empty() || meta.chunk_offsets.is_empty() {
+        return Err(anyhow!(
+            "MP4 CENC 元数据不完整 (samples={}, ivs={}, chunks={})",
+            meta.sample_sizes.len(),
+            meta.ivs.len(),
+            meta.chunk_offsets.len()
+        ));
+    }
+
+    let mut sample_positions: Vec<(u64, usize)> = Vec::with_capacity(meta.sample_sizes.len());
+    let mut sample_idx = 0usize;
+
+    for chunk_idx in 0..meta.chunk_offsets.len() {
+        let chunk_num = (chunk_idx + 1) as u32;
+        let samples_in_chunk = meta
+            .stsc
+            .iter()
+            .rev()
+            .find(|e| e.first_chunk <= chunk_num)
+            .map(|e| e.samples_per_chunk as usize)
+            .unwrap_or(1);
+
+        let mut offset = meta.chunk_offsets[chunk_idx];
+        for _ in 0..samples_in_chunk {
+            if sample_idx >= meta.sample_sizes.len() {
+                break;
+            }
+            let sz = meta.sample_sizes[sample_idx] as usize;
+            sample_positions.push((offset, sz));
+            offset = offset.saturating_add(sz as u64);
+            sample_idx += 1;
+        }
+    }
+
+    let format = if !meta.flac_meta.is_empty() {
+        DecryptedFormat::Flac
+    } else {
+        DecryptedFormat::M4a
+    };
+
+    Ok(Mp4CencMeta {
+        sample_positions,
+        ivs: meta.ivs,
+        flac_meta: meta.flac_meta,
+        stsd_rel_range: meta.stsd_range,
+        format,
+    })
+}
+
 /// Decrypts a CENC-AES-128-CTR encrypted MP4 (M4A or FLAC-in-MP4) using the 16-byte key.
 pub fn decrypt_cenc_mp4(raw: &[u8], key: &[u8; 16]) -> Result<(Vec<u8>, DecryptedFormat)> {
     let mut meta = Mp4TrackMeta::default();

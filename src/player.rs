@@ -1,7 +1,8 @@
+use crate::api::StreamSpec;
+use crate::stream::StreamingAudioSource;
 use anyhow::{anyhow, Result};
 use rodio::source::SeekError;
 use rodio::{OutputStream, Sink, Source};
-use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
@@ -28,9 +29,16 @@ struct SymphoniaSource {
 }
 
 impl SymphoniaSource {
-    fn new(bytes: Vec<u8>, ext: &str) -> Result<Self> {
-        let cursor = Cursor::new(bytes);
-        let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    fn open_stream(rt: tokio::runtime::Handle, spec: &StreamSpec) -> Result<Self> {
+        let stream_src = StreamingAudioSource::open(
+            rt,
+            spec.primary_url.clone(),
+            spec.backup_url.clone(),
+            spec.aes_key,
+            &spec.file_ext,
+        )?;
+        let ext = stream_src.extension();
+        let mss = MediaSourceStream::new(Box::new(stream_src), Default::default());
 
         let mut hint = Hint::new();
         if !ext.is_empty() {
@@ -92,8 +100,8 @@ impl SymphoniaSource {
     }
 }
 
-pub fn verify_decode(bytes: Vec<u8>, ext: &str) -> Result<(u16, u32, usize)> {
-    let src = SymphoniaSource::new(bytes, ext)?;
+pub fn verify_stream(rt: tokio::runtime::Handle, spec: &StreamSpec) -> Result<(u16, u32, usize)> {
+    let src = SymphoniaSource::open_stream(rt, spec)?;
     Ok((src.channels, src.sample_rate, src.sample_buf.len()))
 }
 
@@ -192,11 +200,7 @@ impl Source for SymphoniaSource {
 }
 
 enum PlayerCmd {
-    Play {
-        bytes: Vec<u8>,
-        file_ext: String,
-        duration_secs: f64,
-    },
+    PlayStream(StreamSpec),
     TogglePause,
     SeekDelta(f64),
     SetVolume(f32),
@@ -221,7 +225,7 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn spawn(initial_volume: f32) -> Self {
+    pub fn spawn(rt: tokio::runtime::Handle, initial_volume: f32) -> Self {
         let (tx, rx) = mpsc::channel::<PlayerCmd>();
         let state = Arc::new(Mutex::new(PlaybackSnapshot {
             is_playing: false,
@@ -273,18 +277,15 @@ impl AudioPlayer {
 
             loop {
                 match rx.recv_timeout(Duration::from_millis(80)) {
-                    Ok(PlayerCmd::Play {
-                        bytes,
-                        file_ext,
-                        duration_secs: dur,
-                    }) => {
+                    Ok(PlayerCmd::PlayStream(spec)) => {
                         if let Some(old) = sink.take() {
                             old.stop();
                         }
+                        let dur = spec.duration_secs;
                         let init_res = catch_unwind(AssertUnwindSafe(|| {
                             let new_sink = Sink::try_new(&handle)
                                 .map_err(|e| anyhow!("创建音频 Sink 失败: {}", e))?;
-                            let source = SymphoniaSource::new(bytes, &file_ext)?;
+                            let source = SymphoniaSource::open_stream(rt.clone(), &spec)?;
                             new_sink.set_volume(volume);
                             new_sink.append(source);
                             Ok::<Sink, anyhow::Error>(new_sink)
@@ -426,13 +427,9 @@ impl AudioPlayer {
         }
     }
 
-    pub fn play(&self, bytes: Vec<u8>, file_ext: String, duration_secs: f64) -> Result<()> {
+    pub fn play_stream(&self, spec: StreamSpec) -> Result<()> {
         self.tx
-            .send(PlayerCmd::Play {
-                bytes,
-                file_ext,
-                duration_secs,
-            })
+            .send(PlayerCmd::PlayStream(spec))
             .map_err(|_| anyhow!("音频线程已退出"))
     }
 

@@ -40,13 +40,13 @@ pub struct UserProfile {
 }
 
 #[derive(Debug, Clone)]
-pub struct PlayableAudio {
-    pub bytes: Vec<u8>,
+pub struct StreamSpec {
+    pub primary_url: String,
+    pub backup_url: Option<String>,
+    pub aes_key: Option<[u8; 16]>,
     pub file_ext: String,
     pub quality_label: String,
     pub duration_secs: f64,
-    #[allow(dead_code)]
-    pub is_preview: bool,
     pub lyrics: Vec<LyricLine>,
 }
 
@@ -748,8 +748,9 @@ impl SodaClient {
         Ok((ok, cookie, reason))
     }
 
-    /// Fetches playable audio bytes + synced lyrics for a track.
-    pub async fn fetch_track_audio(&self, cfg: &AppConfig, track: &Track) -> Result<PlayableAudio> {
+    /// Resolves a track's stream URL, AES key, and synced lyrics WITHOUT downloading the full audio file.
+    /// Playback streams on demand via HTTP Range chunks (~0.3-0.5s to first sound, ~2 MB RAM).
+    pub async fn fetch_track_stream(&self, cfg: &AppConfig, track: &Track) -> Result<StreamSpec> {
         let track_json = if cfg.has_cookie() {
             let body = serde_json::json!({
                 "track_id": track.id,
@@ -801,7 +802,12 @@ impl SodaClient {
             .get("MainPlayUrl")
             .and_then(|v| v.as_str())
             .or_else(|| best.get("BackupPlayUrl").and_then(|v| v.as_str()))
-            .ok_or_else(|| anyhow!("未找到音频直链 MainPlayUrl"))?;
+            .ok_or_else(|| anyhow!("未找到音频直链 MainPlayUrl"))?
+            .to_string();
+        let backup_url = best
+            .get("BackupPlayUrl")
+            .and_then(|v| v.as_str())
+            .map(String::from);
 
         let bitrate_kbps = best.get("Bitrate").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
         let format = best.get("Format").and_then(|v| v.as_str()).unwrap_or("m4a");
@@ -812,34 +818,18 @@ impl SodaClient {
             .unwrap_or("");
         let play_auth = best.get("PlayAuth").and_then(|v| v.as_str()).unwrap_or("");
 
-        let backup_url = best.get("BackupPlayUrl").and_then(|v| v.as_str());
-
-        let raw_bytes = match self.download_bytes(play_url).await {
-            Ok(b) => b,
-            Err(first_err) => {
-                if let Some(bk) = backup_url.filter(|u| *u != play_url) {
-                    self.download_bytes(bk)
-                        .await
-                        .with_context(|| format!("主链({})与备链均下载失败", first_err))?
-                } else {
-                    return Err(first_err).context("下载音频流失败");
-                }
-            }
+        let aes_key = if enc_method.eq_ignore_ascii_case("cenc-aes-ctr") && !play_auth.is_empty() {
+            Some(decrypt_spade_a(play_auth)?)
+        } else {
+            None
         };
 
-        let (final_bytes, fmt_tag, file_ext) =
-            if enc_method.eq_ignore_ascii_case("cenc-aes-ctr") && !play_auth.is_empty() {
-                let key = decrypt_spade_a(play_auth)?;
-                let (decrypted, dec_fmt) = decrypt_cenc_mp4(&raw_bytes, &key)?;
-                match dec_fmt {
-                    crate::decrypt::DecryptedFormat::Flac => (decrypted, "FLAC", "flac".to_string()),
-                    crate::decrypt::DecryptedFormat::M4a => (decrypted, "M4A", "m4a".to_string()),
-                }
-            } else if format.eq_ignore_ascii_case("flac") {
-                (raw_bytes, "FLAC", "flac".to_string())
-            } else {
-                (raw_bytes, "M4A", "m4a".to_string())
-            };
+        let is_flac = format.eq_ignore_ascii_case("flac") || bitrate_kbps >= 600;
+        let (fmt_tag, file_ext) = if is_flac {
+            ("FLAC", "flac".to_string())
+        } else {
+            ("M4A", "m4a".to_string())
+        };
 
         let full_secs = (track.duration_ms as f64) / 1000.0;
         let is_preview = full_secs > 10.0 && stream_dur > 0.0 && (stream_dur + 5.0 < full_secs);
@@ -849,14 +839,42 @@ impl SodaClient {
             format!("完整版 {}kbps {}", bitrate_kbps, fmt_tag)
         };
 
-        Ok(PlayableAudio {
-            bytes: final_bytes,
+        Ok(StreamSpec {
+            primary_url: play_url,
+            backup_url,
+            aes_key,
             file_ext,
             quality_label,
             duration_secs: if stream_dur > 0.0 { stream_dur } else { full_secs },
-            is_preview,
             lyrics,
         })
+    }
+
+    /// Downloads and decrypts the full audio file on demand (only called when user presses `d`).
+    pub async fn download_full_audio(&self, spec: &StreamSpec) -> Result<(Vec<u8>, String)> {
+        let raw_bytes = match self.download_bytes(&spec.primary_url).await {
+            Ok(b) => b,
+            Err(first_err) => {
+                if let Some(bk) = spec.backup_url.as_deref().filter(|u| *u != spec.primary_url) {
+                    self.download_bytes(bk)
+                        .await
+                        .with_context(|| format!("主链({})与备链均下载失败", first_err))?
+                } else {
+                    return Err(first_err).context("下载音频流失败");
+                }
+            }
+        };
+
+        if let Some(ref key) = spec.aes_key {
+            let (decrypted, dec_fmt) = decrypt_cenc_mp4(&raw_bytes, key)?;
+            let ext = match dec_fmt {
+                crate::decrypt::DecryptedFormat::Flac => "flac".to_string(),
+                crate::decrypt::DecryptedFormat::M4a => "m4a".to_string(),
+            };
+            Ok((decrypted, ext))
+        } else {
+            Ok((raw_bytes, spec.file_ext.clone()))
+        }
     }
 
     async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
