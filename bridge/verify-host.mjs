@@ -105,7 +105,6 @@ function buildHtml(cfg) {
     <h2>SodaTUI · 汽水音乐安全验证</h2>
     <div id="status">正在加载字节官方验证组件...</div>
   </div>
-  <div id="uc-second-verify"></div>
   <script src="${REACT_URL}"></script>
   <script src="${REACT_DOM_URL}"></script>
   <script>
