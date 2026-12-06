@@ -57,6 +57,7 @@ pub struct AppView<'a> {
     pub search_input: &'a str,
     pub cookie_input: &'a str,
     pub qr_url: Option<&'a str>,
+    pub qr_verify_url: Option<&'a str>,
     pub qr_status: &'a str,
     pub tracks: &'a [Track],
     pub track_selected: usize,
@@ -85,7 +86,7 @@ pub fn render(f: &mut Frame, view: &AppView<'_>) {
 
     match view.mode {
         InputMode::CookieModal => render_cookie_modal(f, view.cookie_input),
-        InputMode::QrModal => render_qr_modal(f, view.qr_url, view.qr_status),
+        InputMode::QrModal => render_qr_modal(f, view.qr_url, view.qr_verify_url, view.qr_status),
         _ => {}
     }
 }
@@ -416,8 +417,8 @@ fn render_cookie_modal(f: &mut Frame, cookie_input: &str) {
     f.render_widget(modal, area);
 }
 
-fn render_qr_modal(f: &mut Frame, qr_url: Option<&str>, qr_status: &str) {
-    let area = centered_rect(70, 82, f.area());
+fn render_qr_modal(f: &mut Frame, qr_url: Option<&str>, verify_url: Option<&str>, qr_status: &str) {
+    let area = centered_rect(76, 84, f.area());
     f.render_widget(Clear, area);
 
     let mut lines: Vec<Line> = vec![
@@ -429,7 +430,19 @@ fn render_qr_modal(f: &mut Frame, qr_url: Option<&str>, qr_status: &str) {
         Line::from(""),
     ];
 
-    if let Some(url) = qr_url {
+    if let Some(vurl) = verify_url {
+        lines.push(Line::from(Span::styled(
+            "验证链接（已尝试用默认浏览器打开，如未弹出请复制下面链接）：",
+            Style::default().fg(Color::Green),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(vurl, Style::default().fg(Color::White))));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "在浏览器完成验证后，回到这里按 [Enter] 完成登录！",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(url) = qr_url {
         if let Ok(code) = QrCode::new(url.as_bytes()) {
             let w = code.width();
             let colors = code.to_colors();
@@ -478,6 +491,7 @@ fn render_qr_modal(f: &mut Frame, qr_url: Option<&str>, qr_status: &str) {
 
     let modal = Paragraph::new(lines)
         .alignment(Alignment::Center)
+        .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .title(" 扫码登录 ")

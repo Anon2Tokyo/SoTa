@@ -67,7 +67,11 @@ pub enum QrPollState {
     Waiting,
     Scanned,
     Confirmed(String),
-    NeedVerify(String),
+    NeedVerify {
+        url: String,
+        sms_code_key: Option<String>,
+        desc: String,
+    },
     Expired,
     Failed(String),
 }
@@ -537,7 +541,12 @@ impl SodaClient {
     }
 
     /// Polls QR login status once with full PC passport headers + x-ss-stub.
-    pub async fn poll_qr_login(&self, session: &QrSession) -> Result<QrPollState> {
+    pub async fn poll_qr_login(
+        &self,
+        session: &QrSession,
+        resend: bool,
+        sms_code_key: Option<&str>,
+    ) -> Result<QrPollState> {
         let trace_id = random_hex(4);
         let mut url = Url::parse("https://api.qishui.com/passport/web/check_qrconnect/")?;
         {
@@ -558,9 +567,17 @@ impl SodaClient {
             let mut form_ser = url::form_urlencoded::Serializer::new(String::new());
             form_ser.append_pair("is_frontier", is_frontier_str);
             form_ser.append_pair("is_new_login", "1");
+            if resend {
+                form_ser.append_pair("is_resend", "true");
+            }
             form_ser.append_pair("need_logo", "false");
             form_ser.append_pair("need_short_url", "false");
             form_ser.append_pair("next", "https://api.qishui.com");
+            if let Some(key) = sms_code_key {
+                if !key.is_empty() {
+                    form_ser.append_pair("sms_code_key", key);
+                }
+            }
             form_ser.append_pair("token", &session.token);
             form_ser.finish()
         };
@@ -590,9 +607,28 @@ impl SodaClient {
         let data = json.get("data").unwrap_or(&json);
         let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
         if err_code == 2046 {
-            return Ok(QrPollState::NeedVerify(
-                "触发风控二次验证(2046)，请改用按 c 粘贴 Cookie".into(),
-            ));
+            let verify_url = data
+                .get("verify_url")
+                .or_else(|| data.get("url"))
+                .or_else(|| data.get("desc_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sms_key = data
+                .pointer("/biz_params/sms_code_key")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let desc = data
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("需要二次安全验证")
+                .to_string();
+            return Ok(QrPollState::NeedVerify {
+                url: verify_url,
+                sms_code_key: sms_key,
+                desc,
+            });
         }
 
         let status = data

@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         }
         println!("[smoke-test] Testing QR login endpoint...");
         let qr = client.start_qr_login(&cfg).await?;
-        let poll = client.poll_qr_login(&qr).await?;
+        let poll = client.poll_qr_login(&qr, false, None).await?;
         println!("[smoke-test] QR OK! token_len={} poll={:?}", qr.token.len(), poll);
         return Ok(());
     }
@@ -123,6 +123,8 @@ async fn run_app(
     let mut search_input = String::new();
     let mut cookie_input = String::new();
     let mut qr_session: Option<QrSession> = None;
+    let mut qr_verify_url: Option<String> = None;
+    let mut qr_sms_key: Option<String> = None;
     let mut qr_status = String::new();
     let mut last_qr_poll = Instant::now();
 
@@ -253,6 +255,8 @@ async fn run_app(
                 }
                 BgMsg::QrStarted(Ok(sess)) => {
                     qr_session = Some(sess);
+                    qr_verify_url = None;
+                    qr_sms_key = None;
                     qr_status = "等待扫码中...".to_string();
                     last_qr_poll = Instant::now();
                 }
@@ -269,13 +273,26 @@ async fn run_app(
                     cfg.cookie = cookie;
                     let _ = cfg.save();
                     qr_session = None;
+                    qr_verify_url = None;
+                    qr_sms_key = None;
                     mode = InputMode::Normal;
                     status_msg = "扫码登录成功！正在加载账号信息与歌单...".to_string();
                     spawn_load_account(&client, cfg, &bg_tx);
                 }
-                BgMsg::QrPolled(Ok(QrPollState::NeedVerify(msg))) => {
-                    qr_session = None;
-                    qr_status = msg;
+                BgMsg::QrPolled(Ok(QrPollState::NeedVerify { url, sms_code_key, desc })) => {
+                    qr_sms_key = sms_code_key;
+                    if !url.is_empty() {
+                        // Open verification URL in user's default browser
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &url])
+                            .spawn();
+                        qr_verify_url = Some(url);
+                        qr_status = format!("需要二次验证(2046): {} — 请在浏览器完成后按 Enter", desc);
+                    } else {
+                        qr_verify_url = None;
+                        qr_session = None;
+                        qr_status = format!("触发2046但接口未返回验证链接({})，请按 c 粘贴 Cookie", desc);
+                    }
                 }
                 BgMsg::QrPolled(Ok(QrPollState::Expired)) => {
                     qr_session = None;
@@ -291,8 +308,8 @@ async fn run_app(
             }
         }
 
-        // Poll QR login every 2 seconds while QR modal is open
-        if mode == InputMode::QrModal {
+        // Poll QR login every 2 seconds while QR modal is open (pause polling during 2046 verification)
+        if mode == InputMode::QrModal && qr_verify_url.is_none() {
             if let Some(ref sess) = qr_session {
                 if last_qr_poll.elapsed() >= Duration::from_secs(2) {
                     last_qr_poll = Instant::now();
@@ -300,7 +317,7 @@ async fn run_app(
                     let s = sess.clone();
                     let tx = bg_tx.clone();
                     tokio::spawn(async move {
-                        let r = c.poll_qr_login(&s).await.map_err(|e| e.to_string());
+                        let r = c.poll_qr_login(&s, false, None).await.map_err(|e| e.to_string());
                         let _ = tx.send(BgMsg::QrPolled(r));
                     });
                 }
@@ -363,6 +380,7 @@ async fn run_app(
                 search_input: &search_input,
                 cookie_input: &cookie_input,
                 qr_url: qr_session.as_ref().map(|s| s.qr_url.as_str()),
+                qr_verify_url: qr_verify_url.as_deref(),
                 qr_status: &qr_status,
                 tracks: &tracks,
                 track_selected,
@@ -447,9 +465,31 @@ async fn run_app(
                         KeyCode::Esc => {
                             mode = InputMode::Normal;
                             qr_session = None;
+                            qr_verify_url = None;
+                            qr_sms_key = None;
+                        }
+                        KeyCode::Enter => {
+                            if qr_verify_url.is_some() {
+                                if let Some(ref sess) = qr_session {
+                                    qr_status = "正在提交验证结果并获取 Cookie...".to_string();
+                                    let c = client.clone();
+                                    let s = sess.clone();
+                                    let key = qr_sms_key.clone();
+                                    let tx = bg_tx.clone();
+                                    tokio::spawn(async move {
+                                        let r = c
+                                            .poll_qr_login(&s, true, key.as_deref())
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(BgMsg::QrPolled(r));
+                                    });
+                                }
+                            }
                         }
                         KeyCode::Char('r') => {
                             qr_session = None;
+                            qr_verify_url = None;
+                            qr_sms_key = None;
                             qr_status = "正在刷新二维码...".to_string();
                             let c = client.clone();
                             let cfg_clone = cfg.clone();
