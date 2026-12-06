@@ -94,7 +94,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
     let mode_badge = if let Some(p) = view.profile {
         let vip = if p.is_vip { " VIP" } else { "" };
         Span::styled(
-            format!(" ● {}{} ", p.nickname, vip),
+            format!(" [{}{}] ", p.nickname, vip),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Green)
@@ -102,7 +102,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
         )
     } else if view.has_cookie {
         Span::styled(
-            " ● Cookie已配置(完整版) ",
+            " [已登录] ",
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Green)
@@ -110,7 +110,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
         )
     } else {
         Span::styled(
-            " ○ 试听模式(L扫码/c填Cookie) ",
+            " [试听模式] ",
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
@@ -120,21 +120,21 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
 
     let search_prompt = if view.mode == InputMode::Search {
         Span::styled(
-            format!(" 🔍 搜索: {}_ ", view.search_input),
+            format!(" 搜索: {}_ ", view.search_input),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )
     } else if view.search_input.is_empty() {
-        Span::styled(" 按 / 搜索 · 按 f 漫游电台 ", Style::default().fg(Color::DarkGray))
+        Span::styled(" /搜索  f电台  L扫码 ", Style::default().fg(Color::DarkGray))
     } else {
         Span::styled(
-            format!(" 🔍 {} ", view.search_input),
+            format!(" 搜索: {} ", view.search_input),
             Style::default().fg(Color::Gray),
         )
     };
 
     let vol_text = Span::styled(
         format!(
-            " [{}] 🔊 {}% ",
+            " [{}] Vol {}% ",
             view.play_mode.label(),
             (view.snap.volume * 100.0).round() as u32
         ),
@@ -143,7 +143,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
 
     let line = Line::from(vec![
         Span::styled(
-            " 🎵 SodaTUI ",
+            " SodaTUI ",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         mode_badge,
@@ -173,12 +173,12 @@ fn render_body(f: &mut Frame, area: Rect, view: &AppView<'_>) {
     let left_title = match view.tab {
         LeftTab::Tracks => {
             if view.radio_active {
-                format!(" 📻 漫游电台 ({}) [f刷新 · Tab切歌单] ", view.tracks.len())
+                format!(" 漫游电台 ({}) [f刷新 Tab歌单] ", view.tracks.len())
             } else {
-                format!(" 歌曲列表 ({}) [f漫游电台 · Tab切歌单] ", view.tracks.len())
+                format!(" 歌曲列表 ({}) [f电台 Tab歌单] ", view.tracks.len())
             }
         }
-        LeftTab::Playlists => format!(" 我的歌单 ({}) [r刷新 · Tab切歌曲] ", view.playlists.len()),
+        LeftTab::Playlists => format!(" 我的歌单 ({}) [r刷新 Tab歌曲] ", view.playlists.len()),
     };
 
     match view.tab {
@@ -197,8 +197,8 @@ fn render_body(f: &mut Frame, area: Rect, view: &AppView<'_>) {
                             .now_playing
                             .map(|np| np.id == t.id)
                             .unwrap_or(false);
-                        let prefix = if playing_mark { "▶ " } else { "  " };
-                        let heart = if t.is_liked { "♥ " } else { "" };
+                        let prefix = if playing_mark { "> " } else { "  " };
+                        let heart = if t.is_liked { "* " } else { "" };
                         let vip = if t.is_vip { " [VIP]" } else { "" };
                         let dur = format_time(t.duration_ms / 1000);
                         let style = if playing_mark {
@@ -323,13 +323,13 @@ fn render_footer(f: &mut Frame, area: Rect, view: &AppView<'_>) {
 
     let (title_text, ratio, time_label) = if let Some(t) = view.now_playing {
         let icon = if view.snap.is_paused {
-            "⏸"
+            "||"
         } else if view.snap.is_playing {
-            "▶"
+            ">"
         } else {
-            "■"
+            "-"
         };
-        let heart = if t.is_liked { " ♥" } else { "" };
+        let heart = if t.is_liked { " [赞]" } else { "" };
         let dur = if view.snap.duration_secs > 0.0 {
             view.snap.duration_secs
         } else {
@@ -353,7 +353,7 @@ fn render_footer(f: &mut Frame, area: Rect, view: &AppView<'_>) {
             ),
         )
     } else {
-        (" ■ 未播放".to_string(), 0.0, "00:00 / 00:00".to_string())
+        (" - 未播放".to_string(), 0.0, "00:00 / 00:00".to_string())
     };
 
     let status_line = Line::from(vec![
@@ -373,7 +373,7 @@ fn render_footer(f: &mut Frame, area: Rect, view: &AppView<'_>) {
     f.render_widget(gauge, rows[1]);
 
     let help = Paragraph::new(Line::from(Span::styled(
-        " [/]搜 [f]漫游电台 [Enter]播 [Space]停 [←/→]快退/快进 [n/p]切歌 [m]模式 [s]红心 [d]下载 [L]扫码 [c]Cookie [q]退",
+        " [/]搜 [f]电台 [Enter]播 [Space]停 [<-/->]进退 [n/p]切歌 [m]模式 [s]收藏 [d]下载 [L]扫码 [c]Cookie [q]退",
         Style::default().fg(Color::DarkGray),
     )));
     f.render_widget(help, rows[2]);

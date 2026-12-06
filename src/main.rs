@@ -9,10 +9,11 @@ mod ui;
 use anyhow::Result;
 use api::{PlayableAudio, Playlist, QrPollState, QrSession, SodaClient, Track, UserProfile};
 use config::AppConfig;
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use lyrics::LyricLine;
 use player::AudioPlayer;
@@ -80,16 +81,26 @@ async fn main() -> Result<()> {
 
     let player = AudioPlayer::spawn(cfg.volume);
 
+    // Ensure terminal is always restored even on unexpected panic
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, LeaveAlternateScreen, Show);
+        orig_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, Clear(ClearType::All), Hide)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
 
     let res = run_app(&mut terminal, &mut cfg, client, player).await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), Clear(ClearType::All), LeaveAlternateScreen, Show)?;
     terminal.show_cursor()?;
 
     res
@@ -367,7 +378,11 @@ async fn run_app(
         })?;
 
         if event::poll(Duration::from_millis(80))? {
-            if let Event::Key(key) = event::read()? {
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    terminal.clear()?;
+                }
+                Event::Key(key) => {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -376,6 +391,7 @@ async fn run_app(
                     break;
                 }
 
+                let prev_mode = mode;
                 match mode {
                     InputMode::Search => match key.code {
                         KeyCode::Esc => mode = InputMode::Normal,
@@ -631,6 +647,11 @@ async fn run_app(
                         _ => {}
                     },
                 }
+                if prev_mode != mode && matches!(prev_mode, InputMode::CookieModal | InputMode::QrModal) {
+                    terminal.clear()?;
+                }
+                }
+                _ => {}
             }
         }
     }
