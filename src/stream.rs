@@ -1,23 +1,42 @@
 use crate::decrypt::{parse_mp4_cenc_meta, DecryptedFormat, Mp4CencMeta};
 use aes::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use anyhow::{anyhow, Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 
-const CHUNK_SIZE: usize = 256 * 1024; // 256 KB per Range request
-const MAX_CACHED_CHUNKS: usize = 8;   // 2 MB max RAM cache!
+const CHUNK_SIZE: usize = 512 * 1024; // 512 KB (~12.8s at 324kbps) per Range request
+const MAX_CACHED_CHUNKS: usize = 6;   // 3 MB max RAM cache
+const READ_AHEAD_CHUNKS: u64 = 2;     // Prefetch 2 chunks ahead (~25s buffer) on background Tokio tasks
+
+struct SharedCache {
+    chunks: VecDeque<(u64, Arc<[u8]>)>,
+    in_flight: HashSet<u64>,
+    errors: HashMap<u64, String>,
+}
 
 struct RangeReader {
     rt: tokio::runtime::Handle,
     http: reqwest::Client,
-    primary_url: String,
-    backup_url: Option<String>,
+    primary_url: Arc<str>,
+    backup_url: Option<Arc<str>>,
     total_len: u64,
-    cache: VecDeque<(u64, Vec<u8>)>, // (chunk_index, bytes)
+    total_chunks: u64,
+    shared: Arc<(Mutex<SharedCache>, Condvar)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for RangeReader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        let (_, cvar) = &*self.shared;
+        cvar.notify_all();
+    }
 }
 
 impl RangeReader {
@@ -35,53 +54,180 @@ impl RangeReader {
             CHUNK_SIZE as u64 - 1,
         ))?;
 
-        let mut cache = VecDeque::with_capacity(MAX_CACHED_CHUNKS);
-        cache.push_back((0, first_chunk));
+        let total_chunks = if total_len == 0 {
+            0
+        } else {
+            (total_len + (CHUNK_SIZE as u64) - 1) / (CHUNK_SIZE as u64)
+        };
 
-        Ok(Self {
+        let mut chunks = VecDeque::with_capacity(MAX_CACHED_CHUNKS);
+        chunks.push_back((0, Arc::from(first_chunk.into_boxed_slice())));
+
+        let shared = Arc::new((
+            Mutex::new(SharedCache {
+                chunks,
+                in_flight: HashSet::new(),
+                errors: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+
+        let reader = Self {
             rt,
             http,
-            primary_url,
-            backup_url,
+            primary_url: Arc::from(primary_url),
+            backup_url: backup_url.map(Arc::from),
             total_len,
-            cache,
-        })
+            total_chunks,
+            shared,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Start background prefetch for chunks 1..=READ_AHEAD_CHUNKS immediately
+        reader.trigger_read_ahead(0);
+        Ok(reader)
     }
 
     fn total_len(&self) -> u64 {
         self.total_len
     }
 
-    fn get_chunk(&mut self, chunk_idx: u64) -> io::Result<&[u8]> {
-        if let Some(pos) = self.cache.iter().position(|(idx, _)| *idx == chunk_idx) {
-            if let Some(entry) = self.cache.remove(pos) {
-                self.cache.push_back(entry);
+    fn spawn_fetch(&self, chunk_idx: u64) {
+        if self.cancelled.load(Ordering::Relaxed) || chunk_idx >= self.total_chunks {
+            return;
+        }
+        let (lock, _) = &*self.shared;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if guard.chunks.iter().any(|(idx, _)| *idx == chunk_idx)
+                || guard.in_flight.contains(&chunk_idx)
+            {
+                return;
             }
-            return Ok(&self.cache.back().unwrap().1);
+            guard.errors.remove(&chunk_idx);
+            guard.in_flight.insert(chunk_idx);
         }
 
         let start = chunk_idx * (CHUNK_SIZE as u64);
-        if start >= self.total_len {
-            return Ok(&[]);
-        }
         let end = (start + (CHUNK_SIZE as u64) - 1).min(self.total_len.saturating_sub(1));
+        let http = self.http.clone();
+        let primary = Arc::clone(&self.primary_url);
+        let backup = self.backup_url.clone();
+        let shared = Arc::clone(&self.shared);
+        let cancelled = Arc::clone(&self.cancelled);
 
-        let (bytes, _) = self
-            .rt
-            .block_on(fetch_range_with_fallback(
-                &self.http,
-                &self.primary_url,
-                self.backup_url.as_deref(),
-                start,
-                end,
-            ))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        self.rt.spawn(async move {
+            if cancelled.load(Ordering::Relaxed) {
+                let (lock, cvar) = &*shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.in_flight.remove(&chunk_idx);
+                    cvar.notify_all();
+                }
+                return;
+            }
 
-        if self.cache.len() >= MAX_CACHED_CHUNKS {
-            self.cache.pop_front();
+            let mut res =
+                fetch_range_with_fallback(&http, &primary, backup.as_deref(), start, end).await;
+            if res.is_err() && !cancelled.load(Ordering::Relaxed) {
+                // One quick retry on transient CDN hiccup
+                res =
+                    fetch_range_with_fallback(&http, &primary, backup.as_deref(), start, end).await;
+            }
+
+            let (lock, cvar) = &*shared;
+            if let Ok(mut guard) = lock.lock() {
+                guard.in_flight.remove(&chunk_idx);
+                if !cancelled.load(Ordering::Relaxed) {
+                    match res {
+                        Ok((bytes, _)) => {
+                            if !guard.chunks.iter().any(|(idx, _)| *idx == chunk_idx) {
+                                if guard.chunks.len() >= MAX_CACHED_CHUNKS {
+                                    guard.chunks.pop_front();
+                                }
+                                guard
+                                    .chunks
+                                    .push_back((chunk_idx, Arc::from(bytes.into_boxed_slice())));
+                            }
+                            guard.errors.remove(&chunk_idx);
+                        }
+                        Err(e) => {
+                            guard.errors.insert(chunk_idx, e.to_string());
+                        }
+                    }
+                }
+                cvar.notify_all();
+            }
+        });
+    }
+
+    fn trigger_read_ahead(&self, current_chunk: u64) {
+        for delta in 1..=READ_AHEAD_CHUNKS {
+            let next_idx = current_chunk + delta;
+            if next_idx < self.total_chunks {
+                self.spawn_fetch(next_idx);
+            }
         }
-        self.cache.push_back((chunk_idx, bytes));
-        Ok(&self.cache.back().unwrap().1)
+    }
+
+    fn get_chunk(&mut self, chunk_idx: u64) -> io::Result<Arc<[u8]>> {
+        if chunk_idx >= self.total_chunks {
+            return Ok(Arc::from([]));
+        }
+
+        // Proactively warm up upcoming chunks in the background so audio thread never stalls
+        self.trigger_read_ahead(chunk_idx);
+
+        // Fast path: check in-memory cache first
+        {
+            let (lock, _) = &*self.shared;
+            let mut guard = lock
+                .lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "cache lock poisoned"))?;
+            if let Some(pos) = guard.chunks.iter().position(|(idx, _)| *idx == chunk_idx) {
+                if let Some(entry) = guard.chunks.remove(pos) {
+                    let data = Arc::clone(&entry.1);
+                    guard.chunks.push_back(entry);
+                    return Ok(data);
+                }
+            }
+        }
+
+        // Cache miss (e.g. seek): ensure fetch is in flight and wait for it
+        self.spawn_fetch(chunk_idx);
+
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "cache lock poisoned"))?;
+        loop {
+            if let Some(pos) = guard.chunks.iter().position(|(idx, _)| *idx == chunk_idx) {
+                if let Some(entry) = guard.chunks.remove(pos) {
+                    let data = Arc::clone(&entry.1);
+                    guard.chunks.push_back(entry);
+                    return Ok(data);
+                }
+            }
+            if let Some(err_msg) = guard.errors.remove(&chunk_idx) {
+                return Err(io::Error::new(io::ErrorKind::Other, err_msg));
+            }
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stream cancelled"));
+            }
+            if !guard.in_flight.contains(&chunk_idx) {
+                drop(guard);
+                self.spawn_fetch(chunk_idx);
+                guard = lock
+                    .lock()
+                    .map_err(|_| io::Error::new(io::ErrorKind::Other, "cache lock poisoned"))?;
+                continue;
+            }
+            guard = cvar
+                .wait(guard)
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "condvar wait poisoned"))?;
+        }
     }
 
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {

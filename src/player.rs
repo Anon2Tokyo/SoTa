@@ -22,6 +22,7 @@ struct SymphoniaSource {
     decoder: Box<dyn SymDecoder>,
     track_id: u32,
     sample_buf: Vec<f32>,
+    conv_buf: Option<SampleBuffer<f32>>,
     buf_pos: usize,
     channels: u16,
     sample_rate: u32,
@@ -87,7 +88,8 @@ impl SymphoniaSource {
             format,
             decoder,
             track_id,
-            sample_buf: Vec::new(),
+            sample_buf: Vec::with_capacity(8192),
+            conv_buf: None,
             buf_pos: 0,
             channels,
             sample_rate,
@@ -129,8 +131,16 @@ impl SymphoniaSource {
                     if frames == 0 {
                         continue;
                     }
-                    let mut sbuf = SampleBuffer::<f32>::new(frames as u64, spec);
-                    copy_interleaved(audio_buf, &mut sbuf);
+                    let needed_samples = frames * spec.channels.count();
+                    let need_new = match &self.conv_buf {
+                        Some(sb) => sb.capacity() < needed_samples,
+                        None => true,
+                    };
+                    if need_new {
+                        self.conv_buf = Some(SampleBuffer::<f32>::new(frames as u64, spec));
+                    }
+                    let sbuf = self.conv_buf.as_mut().unwrap();
+                    copy_interleaved(audio_buf, sbuf);
                     self.sample_buf.extend_from_slice(sbuf.samples());
                     return true;
                 }
