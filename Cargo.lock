@@ -1701,7 +1701,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "soda-tui"
+name = "sota"
 version = "0.1.0"
 dependencies = [
  "aes",

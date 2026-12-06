@@ -21,7 +21,15 @@ fn default_volume() -> f32 {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        PathBuf::from("soda-tui.json")
+        let primary = PathBuf::from("sota.json");
+        if primary.exists() {
+            return primary;
+        }
+        let legacy = PathBuf::from("soda-tui.json");
+        if legacy.exists() {
+            return legacy;
+        }
+        primary
     }
 
     pub fn load_or_init() -> Result<Self> {

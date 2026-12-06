@@ -1,8 +1,10 @@
 [package]
-name = "soda-tui"
+name = "sota"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-lightweight Rust TUI client for SodaMusic (汽水音乐)"
+license = "MIT"
+repository = "https://github.com/Anon2Tokyo/SoTa"
+description = "SoTa — Ultra-lightweight Rust TUI client for SodaMusic (汽水音乐)"
 
 [dependencies]
 aes = "0.8"

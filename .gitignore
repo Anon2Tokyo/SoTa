@@ -3,7 +3,12 @@
 **/*.rs.bk
 
 # User credentials & local config (NEVER commit your Cookie!)
+sota.json
 soda-tui.json
+
+# Proprietary native binaries (NEVER commit!)
+*.node
+*.dll
 
 # Downloaded audio files
 /downloads/

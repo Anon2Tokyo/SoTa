@@ -145,7 +145,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
 
     let left_line = Line::from(vec![
         Span::styled(
-            " SodaTUI ",
+            " SoTa ",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         mode_badge,

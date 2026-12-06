@@ -1,47 +1,95 @@
-# SodaTUI · 汽水音乐轻量终端客户端
+<div align="center">
 
-一个用 **99% 纯 Rust** 编写的汽水音乐（SodaMusic）终端播放器（TUI），运行时仅占 **~20 MB** 私有内存，告别官方 Electron 客户端动辄数 GB 的内存占用。
+# SoTa
 
-## 特性
+**An ultra-lightweight terminal client for SodaMusic (汽水音乐), written in Rust.**
 
-- **极致轻量**：`ratatui` 终端界面 + `symphonia` 原生解码 + `rodio` 音频输出，听歌时仅 ~20 MB 内存，不写磁盘缓存。
-- **按需签名架构**：通过极简本地桥接脚本（`bridge/bdms-signer.mjs`）按需调用用户本机官方客户端的 `bdms.node`，算完即退出（听歌时 0 MB 占用）。
-- **纯 Rust 音频解密**：内置 `spade_a` 密钥解析与 MP4 CENC AES-128-CTR 解密，支持高码率 M4A 与无损 FLAC。
-- **完整听歌体验**：全曲库搜索、私人漫游电台（自动续杯）、个人歌单、实时滚动歌词、红心收藏、快进/快退（Seek）、播放模式切换（顺序/单曲循环/随机）、终端扫码登录、一键下载解密音频。
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://github.com/Anon2Tokyo/SoTa)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-## 环境要求
+English | [简体中文](./README_ZH.md)
 
-- Windows 10/11
-- 本机已安装 **汽水音乐官方 PC 客户端**（只需保留安装目录供自动探测 `bdms.node`，**无需启动运行**）
-- Node.js 18+（仅用于按需调用 `bdms.node`）
-- Rust 工具链（从源码编译时）
+</div>
 
-## 编译与运行
+---
+
+## Features
+
+- **Minimal Footprint** — ~10–30 MB RAM during playback (compared to ~480 MB+ for the official Electron client), single ~4.4 MB release binary.
+- **HTTP Range Streaming & Read-Ahead** — Plays encrypted M4A/FLAC streams on the fly via 512 KB HTTP Range chunks with background read-ahead prefetching (capped at 3 MB RAM cache).
+- **Pure Rust Decryption & Audio Pipeline** — In-process CENC AES-128-CTR decryption (`aes`/`ctr`), container demuxing & decoding (`symphonia`), and WASAPI playback (`rodio`).
+- **Full Core Workflow** — Search tracks, personalized radio feed with auto-refill, user playlists, synced lyrics, play modes (Order / Repeat One / Shuffle), favorites, and background track download.
+- **QR Code & Cookie Auth** — Terminal QR code login with an on-demand browser verification bridge for `2046` human verification, plus manual Cookie input.
+- **Live Telemetry** — Real-time process WorkingSet / Private memory display in the header.
+
+## Prerequisites
+
+- **Windows 10 / 11**
+- **Rust** (1.75+) & **Cargo**
+- **Node.js** (18+) — invoked transiently only when signing API requests (0 MB resident memory during playback)
+- **Official SodaMusic desktop client installed locally** — does **not** need to be running; SoTa only loads its local `bdms.node` signer on demand. No proprietary binaries are bundled in this repository.
+
+## Quick Start
 
 ```powershell
+git clone https://github.com/Anon2Tokyo/SoTa.git
+cd SoTa
 cargo build --release
-.\target\release\soda-tui.exe
+.\target\release\sota.exe
 ```
 
-## 快捷键
+Optional CLI smoke test:
 
-| 按键 | 功能 |
-| :--- | :--- |
-| `/` | 搜索歌曲 |
-| `f` | 启动/刷新私人漫游电台 |
-| `Enter` | 播放选中歌曲 / 打开选中歌单 |
-| `Space` | 暂停 / 继续 |
-| `←` / `→` | 快退 5 秒 / 快进 5 秒 |
-| `n` / `p` | 下一首 / 上一首 |
-| `m` | 切换播放模式（顺序 / 单曲循环 / 随机） |
-| `+` / `-` | 调节音量 |
-| `s` | 红心收藏 / 取消收藏 |
-| `d` | 下载当前已解密音频到 `./downloads/` |
-| `Tab` | 切换「歌曲列表」与「我的歌单」 |
-| `L` | 终端扫码登录 |
-| `c` | 手动导入 Cookie |
-| `q` | 退出 |
+```powershell
+.\target\release\sota.exe --smoke-test "Beautiful World"
+```
 
-## 免责声明
+## Keybindings
 
-本项目仅供**个人学习与技术研究使用**，请配合本人合法账号并遵守相关服务条款。本仓库**不包含、也不修改**任何字节跳动官方二进制文件（如 `bdms.node`、`metasecml.dll`）。
+| Key | Action |
+| --- | --- |
+| `/` | Search tracks (`Enter` to submit, `Esc` to cancel) |
+| `f` | Start / refresh personalized radio feed |
+| `Tab` | Switch between Track List and Playlists |
+| `j` / `k` or `↑` / `↓` | Move selection |
+| `Enter` | Play selected track / open selected playlist |
+| `Space` | Play / Pause |
+| `←` / `→` | Seek -5s / +5s |
+| `n` / `p` | Next / Previous track |
+| `m` | Cycle play mode (Order / Repeat One / Shuffle) |
+| `+` / `-` | Volume up / down |
+| `s` | Toggle favorite (like / unlike) |
+| `d` | Download current track to `downloads/` |
+| `L` | QR code login |
+| `c` | Set Cookie manually |
+| `r` | Refresh account & playlists |
+| `q` | Quit |
+
+## Configuration
+
+SoTa automatically creates `sota.json` in the working directory on first launch (never commit this file).
+
+| Field / Env | Description |
+| --- | --- |
+| `cookie` / `SODA_COOKIE` | Account session cookie (populated automatically after QR login) |
+| `bdms_path` / `QISHUI_BDMS_PATH` | Optional custom path to local `bdms.node` (auto-detected by default) |
+| `volume` | Persisted playback volume (`0.0` – `1.5`) |
+
+## Architecture
+
+```text
+sota.exe (Rust)
+├── TUI (ratatui + crossterm) ── Live lyrics, playlists, RAM monitor
+├── API & Auth (reqwest + tokio) ── Spawns bridge/bdms-signer.mjs on demand
+├── Stream Engine (RangeReader + Read-Ahead) ── 512 KB chunks, 3 MB LRU cap
+└── Audio Engine (AES-128-CTR + Symphonia + Rodio) ── On-the-fly decrypt & decode
+```
+
+## Disclaimer
+
+This project is an independent, non-commercial study client for personal use. It does **not** distribute any proprietary ByteDance/SodaMusic binaries or bypass any paywalls, DRM restrictions, or human verification checks. Please respect the copyright of music creators and the Terms of Service of SodaMusic.
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
