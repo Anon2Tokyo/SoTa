@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod decrypt;
 mod lyrics;
+mod mem;
 mod player;
 mod signer;
 mod stream;
@@ -71,8 +72,9 @@ async fn main() -> Result<()> {
                 move || player::verify_stream(rt_handle, &s)
             })
             .await??;
+            let (ws_mb, priv_mb) = mem::current_memory_mb();
             println!(
-                "[smoke-test] STREAM OK in {:.2}s! {} (.{}) | {:.1}s | {} lyric lines | {}ch @ {}Hz ({} samples)",
+                "[smoke-test] STREAM OK in {:.2}s! {} (.{}) | {:.1}s | {} lyric lines | {}ch @ {}Hz ({} samples) | RAM {:.1}/{:.1} MB",
                 t0.elapsed().as_secs_f64(),
                 spec.quality_label,
                 spec.file_ext,
@@ -80,7 +82,9 @@ async fn main() -> Result<()> {
                 spec.lyrics.len(),
                 ch,
                 sr,
-                samples
+                samples,
+                ws_mb,
+                priv_mb
             );
         }
         println!("[smoke-test] Testing QR login endpoint...");
@@ -161,8 +165,14 @@ async fn run_app(
     }
 
     let mut auto_advanced = false;
+    let mut ram_mb = mem::current_memory_mb();
+    let mut last_ram_sample = Instant::now();
 
     loop {
+        if last_ram_sample.elapsed() >= Duration::from_millis(1500) {
+            ram_mb = mem::current_memory_mb();
+            last_ram_sample = Instant::now();
+        }
         while let Ok(msg) = bg_rx.try_recv() {
             match msg {
                 BgMsg::ProfileResult(Ok(p)) => {
@@ -443,6 +453,7 @@ async fn run_app(
                 quality_label: &quality_label,
                 lyrics: &lyrics,
                 status_msg: &status_msg,
+                ram_mb,
                 snap: &snap,
             };
             ui::render(f, &view);

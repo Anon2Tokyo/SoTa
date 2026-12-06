@@ -67,6 +67,7 @@ pub struct AppView<'a> {
     pub quality_label: &'a str,
     pub lyrics: &'a [LyricLine],
     pub status_msg: &'a str,
+    pub ram_mb: (f64, f64), // (working_set_mb, private_mb)
     pub snap: &'a PlaybackSnapshot,
 }
 
@@ -142,7 +143,7 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
         Style::default().fg(Color::Magenta),
     );
 
-    let line = Line::from(vec![
+    let left_line = Line::from(vec![
         Span::styled(
             " SodaTUI ",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -154,6 +155,8 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
         vol_text,
     ]);
 
+    let ram_label = format!(" RAM {:.1}/{:.1}M ", view.ram_mb.0, view.ram_mb.1);
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(if view.mode == InputMode::Search {
@@ -162,7 +165,24 @@ fn render_header(f: &mut Frame, area: Rect, view: &AppView<'_>) {
             Style::default().fg(Color::DarkGray)
         });
 
-    f.render_widget(Paragraph::new(line).block(block), area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let ram_w = (ram_label.len() as u16).min(inner.width);
+    let header_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(ram_w)])
+        .split(inner);
+
+    f.render_widget(Paragraph::new(left_line), header_cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            ram_label,
+            Style::default().fg(Color::Green),
+        )))
+        .alignment(Alignment::Right),
+        header_cols[1],
+    );
 }
 
 fn render_body(f: &mut Frame, area: Rect, view: &AppView<'_>) {
