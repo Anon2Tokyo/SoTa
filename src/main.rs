@@ -72,8 +72,9 @@ async fn main() -> Result<()> {
             println!("[smoke-test] Decode OK! {}ch @ {}Hz (first packet {} samples)", ch, sr, samples);
         }
         println!("[smoke-test] Testing QR login endpoint...");
-        let qr = client.start_qr_login().await?;
-        println!("[smoke-test] QR OK! token_len={} url_len={}", qr.token.len(), qr.qr_url.len());
+        let qr = client.start_qr_login(&cfg).await?;
+        let poll = client.poll_qr_login(&qr).await?;
+        println!("[smoke-test] QR OK! token_len={} poll={:?}", qr.token.len(), poll);
         return Ok(());
     }
 
@@ -435,9 +436,10 @@ async fn run_app(
                             qr_session = None;
                             qr_status = "正在刷新二维码...".to_string();
                             let c = client.clone();
+                            let cfg_clone = cfg.clone();
                             let tx = bg_tx.clone();
                             tokio::spawn(async move {
-                                let r = c.start_qr_login().await.map_err(|e| e.to_string());
+                                let r = c.start_qr_login(&cfg_clone).await.map_err(|e| e.to_string());
                                 let _ = tx.send(BgMsg::QrStarted(r));
                             });
                         }
@@ -461,9 +463,10 @@ async fn run_app(
                             qr_session = None;
                             qr_status = "正在获取登录二维码...".to_string();
                             let c = client.clone();
+                            let cfg_clone = cfg.clone();
                             let tx = bg_tx.clone();
                             tokio::spawn(async move {
-                                let r = c.start_qr_login().await.map_err(|e| e.to_string());
+                                let r = c.start_qr_login(&cfg_clone).await.map_err(|e| e.to_string());
                                 let _ = tx.send(BgMsg::QrStarted(r));
                             });
                         }

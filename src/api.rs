@@ -4,6 +4,7 @@ use crate::lyrics::{parse_lyrics, LyricLine};
 use crate::signer::sign_pc_request;
 use anyhow::{anyhow, Context, Result};
 use md5::{Digest, Md5};
+use rand::Rng;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ use url::Url;
 
 const MOBILE_UA: &str = "com.luna.music/8986 (Linux; U; Android 14; zh_CN; Pixel 8; build/TQ3A; tt-ok/3.12.0.2)";
 const PC_UA: &str = "LunaPC/3.9.0(30090000)";
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const PASSPORT_UA: &str = "LunaPC/3.0.0(290101097)";
 
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -53,6 +54,11 @@ pub struct PlayableAudio {
 pub struct QrSession {
     pub token: String,
     pub qr_url: String,
+    pub is_frontier: bool,
+    pub device_id: String,
+    pub install_id: String,
+    pub ms_token: String,
+    pub portrait_id: String,
     pub cookie_header: String,
 }
 
@@ -392,13 +398,92 @@ impl SodaClient {
         Ok(tracks)
     }
 
-    /// Starts a QR login session via Douyin/SodaMusic passport endpoint.
-    pub async fn start_qr_login(&self) -> Result<QrSession> {
-        let url = "https://api.qishui.com/passport/web/get_qrcode/?passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1&aid=386088&next=https://api.qishui.com&need_logo=false&need_short_url=false&is_new_login=1";
+    fn passport_query(
+        device_id: &str,
+        install_id: &str,
+        ms_token: &str,
+        trace_id: &str,
+        extra: &[(&str, &str)],
+    ) -> Vec<(&'static str, String)> {
+        let mut params: Vec<(&'static str, String)> = vec![
+            ("account_sdk_source", "web".into()),
+            ("account_sdk_source_info", "00".into()),
+            ("aid", "386088".into()),
+            ("biz_trace_id", trace_id.into()),
+            ("device_id", device_id.into()),
+            ("device_platform", "PC".into()),
+            ("did", device_id.into()),
+            ("iid", install_id.into()),
+            ("install_id", install_id.into()),
+            ("is_from_iesaccountsaas", "1".into()),
+            ("is_from_ttaccountsdk", "1".into()),
+            ("is_new_login", "1".into()),
+            ("language", "zh".into()),
+            ("msToken", ms_token.into()),
+            ("p_bd", "1.0.0.41".into()),
+            ("p_js_t", "pro".into()),
+            ("p_js_v", "2.4.13".into()),
+            ("p_ver", "1.0.29".into()),
+            ("p_zt", "3.3.5".into()),
+            ("passport_jssdk_type", "normal".into()),
+            ("passport_jssdk_version", "2.4.13".into()),
+            ("request_host", "app%3A%2F%2Fresources".into()),
+            ("version_code", "3.5.2".into()),
+        ];
+        for (k, v) in extra {
+            // Avoid duplicate keys
+            if let Some(existing) = params.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = (*v).to_string();
+            } else {
+                // Only known static keys are passed in extra
+                match *k {
+                    "next" => params.push(("next", (*v).to_string())),
+                    "need_logo" => params.push(("need_logo", (*v).to_string())),
+                    "need_short_url" => params.push(("need_short_url", (*v).to_string())),
+                    _ => {}
+                }
+            }
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        params
+    }
+
+    /// Starts a QR login session matching SodaMusic PC passport protocol (avoids err=1049).
+    pub async fn start_qr_login(&self, cfg: &AppConfig) -> Result<QrSession> {
+        let device_id = cfg.device_id.clone();
+        let install_id = device_id
+            .parse::<u64>()
+            .map(|n| (n.saturating_add(7)).to_string())
+            .unwrap_or_else(|_| device_id.clone());
+        let ms_token = random_ms_token();
+        let portrait_id = format!("{}.login", random_hex(16));
+        let trace_id = random_hex(4);
+
+        let mut url = Url::parse("https://api.qishui.com/passport/web/get_qrcode/")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in Self::passport_query(
+                &device_id,
+                &install_id,
+                &ms_token,
+                &trace_id,
+                &[
+                    ("next", "https://api.qishui.com"),
+                    ("need_logo", "false"),
+                    ("need_short_url", "false"),
+                ],
+            ) {
+                pairs.append_pair(k, &v);
+            }
+        }
+
         let resp = self
             .http
             .get(url)
-            .header("User-Agent", WEB_UA)
+            .header("User-Agent", PASSPORT_UA)
+            .header("Accept", "application/json, text/javascript")
+            .header("x-tt-passport-verify-portrait", &portrait_id)
+            .header("x-tt-passport-trace-id", &trace_id)
             .send()
             .await
             .context("请求登录二维码失败")?;
@@ -422,6 +507,11 @@ impl SodaClient {
             .ok_or_else(|| anyhow!("响应缺少 token"))?
             .to_string();
 
+        let is_frontier = data
+            .get("is_frontier")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let qr_url = data
             .get("qrcode_index_url")
             .and_then(|v| v.as_str())
@@ -437,25 +527,58 @@ impl SodaClient {
         Ok(QrSession {
             token,
             qr_url,
+            is_frontier,
+            device_id,
+            install_id,
+            ms_token,
+            portrait_id,
             cookie_header,
         })
     }
 
-    /// Polls QR login status once.
+    /// Polls QR login status once with full PC passport headers + x-ss-stub.
     pub async fn poll_qr_login(&self, session: &QrSession) -> Result<QrPollState> {
-        let url = "https://api.qishui.com/passport/web/check_qrconnect/?passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1&aid=386088&iid=27960026095955";
+        let trace_id = random_hex(4);
+        let mut url = Url::parse("https://api.qishui.com/passport/web/check_qrconnect/")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in Self::passport_query(
+                &session.device_id,
+                &session.install_id,
+                &session.ms_token,
+                &trace_id,
+                &[],
+            ) {
+                pairs.append_pair(k, &v);
+            }
+        }
+
+        let is_frontier_str = if session.is_frontier { "true" } else { "false" };
+        let body = {
+            let mut form_ser = url::form_urlencoded::Serializer::new(String::new());
+            form_ser.append_pair("is_frontier", is_frontier_str);
+            form_ser.append_pair("is_new_login", "1");
+            form_ser.append_pair("need_logo", "false");
+            form_ser.append_pair("need_short_url", "false");
+            form_ser.append_pair("next", "https://api.qishui.com");
+            form_ser.append_pair("token", &session.token);
+            form_ser.finish()
+        };
+
+        let mut hasher = Md5::new();
+        hasher.update(body.as_bytes());
+        let stub = hex::encode_upper(hasher.finalize());
+
         let mut req = self
             .http
             .post(url)
-            .header("User-Agent", WEB_UA)
-            .form(&[
-                ("need_logo", "false"),
-                ("need_short_url", "false"),
-                ("is_frontier", "true"),
-                ("token", session.token.as_str()),
-                ("is_new_login", "1"),
-                ("next", "https://api.qishui.com"),
-            ]);
+            .header("User-Agent", PASSPORT_UA)
+            .header("Accept", "application/json, text/javascript")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("x-ss-stub", &stub)
+            .header("x-tt-passport-verify-portrait", &session.portrait_id)
+            .header("x-tt-passport-trace-id", &trace_id)
+            .body(body);
 
         if !session.cookie_header.is_empty() {
             req = req.header("Cookie", &session.cookie_header);
@@ -468,7 +591,7 @@ impl SodaClient {
         let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
         if err_code == 2046 {
             return Ok(QrPollState::NeedVerify(
-                "触发风控二次验证(2046)，请改用按 c 粘贴浏览器 Cookie".into(),
+                "触发风控二次验证(2046)，请改用按 c 粘贴 Cookie".into(),
             ));
         }
 
@@ -491,13 +614,12 @@ impl SodaClient {
         match status.as_str() {
             "1" | "new" => Ok(QrPollState::Waiting),
             "2" | "scanned" => Ok(QrPollState::Scanned),
-            "3" | "confirmed" => {
-                // If ByteDance passport returns a redirect_url, follow it to harvest final session cookies
+            "3" | "confirmed" | "success" => {
                 if !redirect_url.is_empty() && !merged.contains("sessionid") {
                     if let Ok(r_resp) = self
                         .http
                         .get(&redirect_url)
-                        .header("User-Agent", WEB_UA)
+                        .header("User-Agent", PASSPORT_UA)
                         .header("Cookie", &merged)
                         .send()
                         .await
@@ -509,12 +631,14 @@ impl SodaClient {
                     Ok(QrPollState::Confirmed(merged))
                 } else {
                     Ok(QrPollState::Failed(
-                        "手机已确认，但响应未下发 sessionid（可能需浏览器环境完成跳转），请按 c 粘贴 Cookie".into(),
+                        "手机已确认，但未收到 sessionid Cookie".into(),
                     ))
                 }
             }
-            "4" | "refused" | "cancelled" => Ok(QrPollState::Failed("手机端已取消登录".into())),
-            "5" | "expired" => Ok(QrPollState::Expired),
+            "4" | "refused" | "cancelled" | "canceled" | "rejected" => {
+                Ok(QrPollState::Failed("手机端已取消登录".into()))
+            }
+            "5" | "expired" | "expire" | "timeout" => Ok(QrPollState::Expired),
             other => {
                 let desc = data
                     .get("description")
@@ -641,7 +765,7 @@ impl SodaClient {
         let json: Value = self
             .http
             .get(url)
-            .header("User-Agent", WEB_UA)
+            .header("User-Agent", PASSPORT_UA)
             .send()
             .await?
             .json()
@@ -649,6 +773,21 @@ impl SodaClient {
             .context("解析 H5 seo_track 失败")?;
         Ok(json)
     }
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut rng = rand::thread_rng();
+    let mut buf = vec![0u8; bytes];
+    rng.fill(&mut buf[..]);
+    hex::encode(buf)
+}
+
+fn random_ms_token() -> String {
+    use base64::Engine;
+    let mut rng = rand::thread_rng();
+    let mut buf = [0u8; 87];
+    rng.fill(&mut buf[..]);
+    base64::engine::general_purpose::URL_SAFE.encode(buf)
 }
 
 fn build_header_map(base: &BTreeMap<String, String>, extra: &BTreeMap<String, String>) -> HeaderMap {
