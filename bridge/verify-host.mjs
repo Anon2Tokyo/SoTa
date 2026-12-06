@@ -1,14 +1,19 @@
 #!/usr/bin/env node
-// Temporary local host page for ByteDance 2046 human verification (ucWebSecondVerify).
-// Reads JSON config from stdin, serves the official UMD verification widget on 127.0.0.1:<port>,
-// opens the user's default browser so the user can complete verification manually,
-// proxies verification API calls to https://api.qishui.com, prints {"ok":true,"cookie":"..."} to stdout, and exits.
+// Chrome/Edge CDP same-origin host for ByteDance 2046 human verification (ucWebSecondVerify).
+// Uses Node 24 built-in WebSocket + fetch (zero npm dependencies).
+// Launches a temporary isolated Edge/Chrome window, intercepts https://api.qishui.com/__soda_verify__
+// via CDP Fetch.enable so location.origin is genuinely https://api.qishui.com,
+// lets the user complete official verification manually, harvests cookies via CDP Network.getCookies,
+// closes the temp browser, prints {"ok":true,"cookie":"..."} to stdout, and exits.
 
-import http from 'node:http'
-import https from 'node:https'
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
 import { spawn } from 'node:child_process'
 
-const UPSTREAM = 'https://api.qishui.com'
+const ORIGIN = 'https://api.qishui.com'
+const VIRTUAL_URL = `${ORIGIN}/__soda_verify__`
 const PASSPORT_UA = 'LunaPC/3.0.0(290101097)'
 
 async function readStdin() {
@@ -17,36 +22,57 @@ async function readStdin() {
   return Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '')
 }
 
-function mergeCookies(a, b) {
-  const map = new Map()
-  for (const src of [a, b]) {
-    for (const part of String(src || '').split(';')) {
-      const idx = part.indexOf('=')
-      if (idx > 0) {
-        const k = part.slice(0, idx).trim()
-        const v = part.slice(idx + 1).trim()
-        if (k) map.set(k, v)
+function findBrowser() {
+  const candidates = [
+    process.env.SODA_BROWSER_PATH,
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe'),
+  ].filter(Boolean)
+  return candidates.find((p) => fs.existsSync(p)) || ''
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.unref()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address()
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+async function waitForPageTarget(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`)
+      if (res.ok) {
+        const list = await res.json()
+        const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
+        if (page) return page.webSocketDebuggerUrl
       }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  throw new Error('等待浏览器 CDP 调试端口超时')
+}
+
+function parseCookiePairs(cookieHeader) {
+  const out = []
+  for (const part of String(cookieHeader || '').split(';')) {
+    const idx = part.indexOf('=')
+    if (idx > 0) {
+      const name = part.slice(0, idx).trim()
+      const value = part.slice(idx + 1).trim()
+      if (name) out.push({ name, value })
     }
   }
-  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
-}
-
-function extractSetCookies(headers) {
-  const raw = headers['set-cookie']
-  if (!raw) return ''
-  const arr = Array.isArray(raw) ? raw : [raw]
-  return arr.map((s) => String(s).split(';')[0].trim()).filter(Boolean).join('; ')
-}
-
-function openBrowser(url) {
-  if (process.platform === 'win32') {
-    spawn('cmd', ['/C', 'start', '', url], { detached: true, stdio: 'ignore' }).unref()
-  } else if (process.platform === 'darwin') {
-    spawn('open', [url], { detached: true, stdio: 'ignore' }).unref()
-  } else {
-    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
-  }
+  return out
 }
 
 function buildHtml(cfg) {
@@ -65,7 +91,7 @@ function buildHtml(cfg) {
   <title>汽水音乐安全验证 · SodaTUI</title>
   <style>
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: #12141a; color: #eef2f6; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-    .card { text-align: center; padding: 28px 36px; border-radius: 14px; background: #1c1f29; box-shadow: 0 12px 36px rgba(0,0,0,.45); max-width: 520px; }
+    .card { text-align: center; padding: 24px 32px; border-radius: 14px; background: #1c1f29; box-shadow: 0 12px 36px rgba(0,0,0,.45); max-width: 420px; }
     h2 { margin: 0 0 10px; font-size: 18px; color: #5ce1e6; }
     #status { font-size: 14px; color: #cbd5e1; line-height: 1.6; }
   </style>
@@ -73,7 +99,7 @@ function buildHtml(cfg) {
 <body>
   <div class="card">
     <h2>SodaTUI · 汽水音乐安全验证</h2>
-    <div id="status">正在加载字节官方验证组件，请稍候...</div>
+    <div id="status">正在加载字节官方验证组件...</div>
   </div>
   <div id="uc-second-verify"></div>
   <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.production.min.js"></script>
@@ -83,21 +109,18 @@ function buildHtml(cfg) {
       const cfg = ${safePayload};
       const statusEl = document.getElementById('status');
       const setStatus = (t) => { statusEl.textContent = t; };
-
-      async function reportDone(ok, reason) {
-        try {
-          await fetch('/__done', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ok: !!ok, reason: reason || '' }),
-          });
-        } catch {}
-        setStatus(ok ? '验证通过！正在回传给 SodaTUI，可以关闭此页面了。' : ('验证未完成：' + (reason || '已取消')));
+      let reported = false;
+      function finish(ok, reason) {
+        if (reported) return;
+        reported = true;
+        setStatus(ok ? '验证通过！正在回传给 SodaTUI...' : ('验证未完成：' + (reason || '已取消')));
+        if (typeof window.__sodaVerifyDone === 'function') {
+          window.__sodaVerifyDone(JSON.stringify({ ok: !!ok, reason: reason || '' }));
+        }
       }
 
       if (!window.React || !window.ReactDOM) {
-        setStatus('React 运行时加载失败（请检查网络连接）。');
-        return reportDone(false, 'react_load_failed');
+        return finish(false, 'react_load_failed');
       }
 
       window.ucSecondVerifyReact = window.React;
@@ -106,10 +129,7 @@ function buildHtml(cfg) {
 
       const decision = cfg.decision || {};
       const scriptUrl = decision.verify_url || decision.url || decision.desc_url || '';
-      if (!scriptUrl) {
-        setStatus('未收到官方验证脚本地址。');
-        return reportDone(false, 'missing_verify_url');
-      }
+      if (!scriptUrl) return finish(false, 'missing_verify_url');
 
       let finalUrl = scriptUrl;
       try {
@@ -131,17 +151,15 @@ function buildHtml(cfg) {
           s.crossOrigin = 'anonymous';
           s.src = finalUrl;
           s.onload = resolve;
-          s.onerror = () => reject(new Error('验证脚本加载失败'));
+          s.onerror = () => reject(new Error('script_load_failed'));
           document.head.appendChild(s);
         });
       } catch (e) {
-        setStatus(String(e.message || e));
-        return reportDone(false, 'script_load_failed');
+        return finish(false, String(e.message || e));
       }
 
       if (typeof window.ucWebSecondVerify !== 'function') {
-        setStatus('官方验证组件未导出 ucWebSecondVerify。');
-        return reportDone(false, 'missing_ucWebSecondVerify');
+        return finish(false, 'missing_ucWebSecondVerify');
       }
 
       setStatus('请在弹出的官方验证框中手动完成验证...');
@@ -160,7 +178,7 @@ function buildHtml(cfg) {
             version_code: '3.5.2',
           },
           newSecondVerifyWebOptions: {
-            host: location.origin,
+            host: '${ORIGIN}',
             verifyAppName: '汽水音乐',
           },
           verify_portrait_id: cfg.portrait_id,
@@ -173,12 +191,12 @@ function buildHtml(cfg) {
           fun: 'verify',
           uc_account_verify_version: '1.0.29',
           verifyFinishCallback: (result) => {
-            reportDone(result && result.status === true, result && result.status === true ? 'ok' : 'cancelled');
+            const ok = !!(result && result.status === true);
+            finish(ok, ok ? 'ok' : (result && result.message) || 'cancelled');
           },
         });
       } catch (e) {
-        setStatus('组件渲染异常：' + String(e && e.message ? e.message : e));
-        reportDone(false, 'render_error');
+        finish(false, 'render_error:' + String(e && e.message ? e.message : e));
       }
     })();
   </script>
@@ -186,85 +204,134 @@ function buildHtml(cfg) {
 </html>`
 }
 
-const rawInput = await readStdin()
-const cfg = JSON.parse(rawInput || '{}')
-let sessionCookie = cfg.cookie_header || ''
-let finished = false
+async function main() {
+  const rawInput = await readStdin()
+  const cfg = JSON.parse(rawInput || '{}')
 
-function done(result) {
-  if (finished) return
-  finished = true
-  process.stdout.write(JSON.stringify({ ...result, cookie: sessionCookie }))
-  setTimeout(() => process.exit(0), 200)
+  const browserPath = findBrowser()
+  if (!browserPath) {
+    throw new Error('未找到 Edge 或 Chrome 浏览器，请设置 SODA_BROWSER_PATH')
+  }
+
+  const port = await getFreePort()
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'soda-tui-cdp-'))
+
+  const browser = spawn(
+    browserPath,
+    [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${userDataDir}`,
+      '--app=about:blank',
+      '--window-size=480,620',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+    ],
+    { stdio: 'ignore' }
+  )
+
+  let finished = false
+  let ws = null
+
+  function cleanupAndExit(result) {
+    if (finished) return
+    finished = true
+    try { if (ws) ws.close() } catch {}
+    try { browser.kill() } catch {}
+    setTimeout(() => {
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }) } catch {}
+      process.stdout.write(JSON.stringify(result))
+      process.exit(0)
+    }, 300)
+  }
+
+  browser.on('exit', () => {
+    cleanupAndExit({ ok: false, cookie: cfg.cookie_header || '', reason: 'window_closed' })
+  })
+
+  const timeout = setTimeout(() => {
+    cleanupAndExit({ ok: false, cookie: cfg.cookie_header || '', reason: 'timeout' })
+  }, 180_000)
+
+  const wsUrl = await waitForPageTarget(port)
+  ws = new WebSocket(wsUrl)
+
+  let nextId = 1
+  const pending = new Map()
+
+  function sendCdp(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++
+      pending.set(id, { resolve, reject })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
+  }
+
+  const htmlBase64 = Buffer.from(buildHtml(cfg), 'utf8').toString('base64')
+
+  ws.addEventListener('message', async (ev) => {
+    const msg = JSON.parse(String(ev.data))
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) reject(new Error(msg.error.message || 'CDP error'))
+      else resolve(msg.result)
+      return
+    }
+
+    if (msg.method === 'Fetch.requestPaused') {
+      const { requestId, request } = msg.params
+      if (request.url === VIRTUAL_URL || request.url.startsWith(`${VIRTUAL_URL}?`)) {
+        await sendCdp('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: htmlBase64,
+        }).catch(() => {})
+      } else {
+        await sendCdp('Fetch.continueRequest', { requestId }).catch(() => {})
+      }
+      return
+    }
+
+    if (msg.method === 'Runtime.bindingCalled' && msg.params.name === '__sodaVerifyDone') {
+      clearTimeout(timeout)
+      let payload = { ok: false, reason: '' }
+      try { payload = JSON.parse(msg.params.payload || '{}') } catch {}
+      let cookieStr = cfg.cookie_header || ''
+      try {
+        const res = await sendCdp('Network.getCookies', { urls: [ORIGIN] })
+        if (res && Array.isArray(res.cookies) && res.cookies.length > 0) {
+          cookieStr = res.cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+        }
+      } catch {}
+      cleanupAndExit({ ok: !!payload.ok, cookie: cookieStr, reason: payload.reason || '' })
+    }
+  })
+
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true })
+    ws.addEventListener('error', () => reject(new Error('CDP WebSocket 连接失败')), { once: true })
+  })
+
+  await sendCdp('Page.enable')
+  await sendCdp('Network.enable')
+  await sendCdp('Runtime.enable')
+  await sendCdp('Network.setUserAgentOverride', { userAgent: PASSPORT_UA })
+  await sendCdp('Runtime.addBinding', { name: '__sodaVerifyDone' })
+
+  for (const { name, value } of parseCookiePairs(cfg.cookie_header)) {
+    await sendCdp('Network.setCookie', { name, value, url: ORIGIN }).catch(() => {})
+  }
+
+  await sendCdp('Fetch.enable', {
+    patterns: [{ urlPattern: `${VIRTUAL_URL}*`, requestStage: 'Request' }],
+  })
+
+  await sendCdp('Page.navigate', { url: VIRTUAL_URL })
 }
 
-// Timeout after 3 minutes so process never leaks
-const timeout = setTimeout(() => done({ ok: false, reason: 'timeout' }), 180_000)
-
-const server = http.createServer((req, res) => {
-  if (req.url === '/' || req.url.startsWith('/?')) {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(buildHtml(cfg))
-    return
-  }
-
-  if (req.url === '/__done' && req.method === 'POST') {
-    const chunks = []
-    req.on('data', (c) => chunks.push(c))
-    req.on('end', () => {
-      let body = {}
-      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {}
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end('{"received":true}')
-      clearTimeout(timeout)
-      server.close()
-      done({ ok: !!body.ok, reason: body.reason || '' })
-    })
-    return
-  }
-
-  // Proxy verification API requests to https://api.qishui.com
-  const targetUrl = new URL(req.url, UPSTREAM)
-  const reqChunks = []
-  req.on('data', (c) => reqChunks.push(c))
-  req.on('end', () => {
-    const bodyBuf = Buffer.concat(reqChunks)
-    const outHeaders = {
-      'user-agent': PASSPORT_UA,
-      'accept': req.headers['accept'] || 'application/json, text/plain, */*',
-      'origin': UPSTREAM,
-      'referer': `${UPSTREAM}/`,
-      'x-tt-passport-verify-portrait': cfg.portrait_id || '',
-    }
-    if (req.headers['content-type']) outHeaders['content-type'] = req.headers['content-type']
-    if (bodyBuf.length > 0) outHeaders['content-length'] = String(bodyBuf.length)
-    const combinedCookie = mergeCookies(sessionCookie, req.headers['cookie'] || '')
-    if (combinedCookie) outHeaders['cookie'] = combinedCookie
-
-    const upReq = https.request(
-      targetUrl,
-      { method: req.method, headers: outHeaders },
-      (upRes) => {
-        const setC = extractSetCookies(upRes.headers)
-        if (setC) sessionCookie = mergeCookies(sessionCookie, setC)
-        const respHeaders = { ...upRes.headers }
-        delete respHeaders['content-security-policy']
-        delete respHeaders['x-frame-options']
-        res.writeHead(upRes.statusCode || 200, respHeaders)
-        upRes.pipe(res)
-      }
-    )
-    upReq.on('error', (err) => {
-      res.writeHead(502, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: String(err.message || err) }))
-    })
-    if (bodyBuf.length > 0) upReq.write(bodyBuf)
-    upReq.end()
-  })
-})
-
-server.listen(0, '127.0.0.1', () => {
-  const addr = server.address()
-  const localUrl = `http://127.0.0.1:${addr.port}/`
-  openBrowser(localUrl)
+main().catch((err) => {
+  process.stderr.write(String(err && err.message ? err.message : err))
+  process.exit(1)
 })
