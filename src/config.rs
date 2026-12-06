@@ -76,18 +76,26 @@ impl AppConfig {
     }
 
     pub fn resolve_bridge_script() -> PathBuf {
-        let local = PathBuf::from("bridge").join("bdms-signer.mjs");
+        Self::resolve_bridge_file("bdms-signer.mjs")
+    }
+
+    pub fn resolve_verify_host_script() -> PathBuf {
+        Self::resolve_bridge_file("verify-host.mjs")
+    }
+
+    fn resolve_bridge_file(name: &str) -> PathBuf {
+        let local = PathBuf::from("bridge").join(name);
         if local.exists() {
             return local;
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let candidate = dir.join("bridge").join("bdms-signer.mjs");
+                let candidate = dir.join("bridge").join(name);
                 if candidate.exists() {
                     return candidate;
                 }
                 if let Some(parent) = dir.parent().and_then(Path::parent) {
-                    let dev_candidate = parent.join("bridge").join("bdms-signer.mjs");
+                    let dev_candidate = parent.join("bridge").join(name);
                     if dev_candidate.exists() {
                         return dev_candidate;
                     }

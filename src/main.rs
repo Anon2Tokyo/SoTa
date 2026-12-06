@@ -39,6 +39,7 @@ enum BgMsg {
     FavoriteResult(String, bool, Result<(), String>),
     QrStarted(Result<QrSession, String>),
     QrPolled(Result<QrPollState, String>),
+    VerifyHostDone(Result<(bool, String, String), String>),
 }
 
 #[tokio::main]
@@ -279,20 +280,59 @@ async fn run_app(
                     status_msg = "扫码登录成功！正在加载账号信息与歌单...".to_string();
                     spawn_load_account(&client, cfg, &bg_tx);
                 }
-                BgMsg::QrPolled(Ok(QrPollState::NeedVerify { url, sms_code_key, desc })) => {
+                BgMsg::QrPolled(Ok(QrPollState::NeedVerify {
+                    url,
+                    decision,
+                    sms_code_key,
+                    desc,
+                })) => {
                     qr_sms_key = sms_code_key;
                     if !url.is_empty() {
-                        // Open verification URL in user's default browser
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &url])
-                            .spawn();
-                        qr_verify_url = Some(url);
-                        qr_status = format!("需要二次验证(2046): {} — 请在浏览器完成后按 Enter", desc);
+                        qr_verify_url = Some("已在浏览器打开本地安全验证页（完成后将自动登录）".into());
+                        qr_status = format!("需要二次验证(2046): {} — 请在浏览器弹窗完成验证", desc);
+                        if let Some(sess) = qr_session.clone() {
+                            let tx = bg_tx.clone();
+                            tokio::spawn(async move {
+                                let r = SodaClient::run_browser_verification(&sess, &decision)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(BgMsg::VerifyHostDone(r));
+                            });
+                        }
                     } else {
                         qr_verify_url = None;
                         qr_session = None;
                         qr_status = format!("触发2046但接口未返回验证链接({})，请按 c 粘贴 Cookie", desc);
                     }
+                }
+                BgMsg::VerifyHostDone(Ok((true, updated_cookie, _))) => {
+                    qr_status = "浏览器验证通过！正在自动获取登录 Cookie...".to_string();
+                    if let Some(ref mut sess) = qr_session {
+                        if !updated_cookie.is_empty() {
+                            sess.cookie_header = updated_cookie;
+                        }
+                        let c = client.clone();
+                        let s = sess.clone();
+                        let key = qr_sms_key.clone();
+                        let tx = bg_tx.clone();
+                        tokio::spawn(async move {
+                            let r = c
+                                .poll_qr_login(&s, true, key.as_deref())
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(BgMsg::QrPolled(r));
+                        });
+                    }
+                }
+                BgMsg::VerifyHostDone(Ok((false, _, reason))) => {
+                    qr_verify_url = None;
+                    qr_session = None;
+                    qr_status = format!("安全验证未完成({})，按 r 刷新二维码重试", reason);
+                }
+                BgMsg::VerifyHostDone(Err(e)) => {
+                    qr_verify_url = None;
+                    qr_session = None;
+                    qr_status = format!("验证页启动失败: {}", e);
                 }
                 BgMsg::QrPolled(Ok(QrPollState::Expired)) => {
                     qr_session = None;

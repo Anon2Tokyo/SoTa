@@ -69,6 +69,7 @@ pub enum QrPollState {
     Confirmed(String),
     NeedVerify {
         url: String,
+        decision: Value,
         sms_code_key: Option<String>,
         desc: String,
     },
@@ -626,6 +627,7 @@ impl SodaClient {
                 .to_string();
             return Ok(QrPollState::NeedVerify {
                 url: verify_url,
+                decision: data.clone(),
                 sms_code_key: sms_key,
                 desc,
             });
@@ -686,6 +688,63 @@ impl SodaClient {
                 )))
             }
         }
+    }
+
+    /// Launches local temporary verification host page in the user's browser for 2046 verification.
+    pub async fn run_browser_verification(
+        session: &QrSession,
+        decision: &Value,
+    ) -> Result<(bool, String, String)> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        use tokio::process::Command;
+
+        let script = AppConfig::resolve_verify_host_script();
+        if !script.exists() {
+            return Err(anyhow!("找不到验证托管脚本: {}", script.display()));
+        }
+
+        let payload = serde_json::json!({
+            "decision": decision,
+            "device_id": session.device_id,
+            "install_id": session.install_id,
+            "portrait_id": session.portrait_id,
+            "cookie_header": session.cookie_header,
+        })
+        .to_string();
+
+        let mut child = Command::new("node")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("启动本地验证页面失败")?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!("本地验证服务异常: {}", err.trim()));
+        }
+
+        let v: Value = serde_json::from_slice(&output.stdout).context("解析验证结果失败")?;
+        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        let cookie = v
+            .get("cookie")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let reason = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok((ok, cookie, reason))
     }
 
     /// Fetches playable audio bytes + synced lyrics for a track.
