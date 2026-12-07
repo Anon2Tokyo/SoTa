@@ -438,6 +438,17 @@ impl AudioPlayer {
     }
 
     pub fn play_stream(&self, spec: StreamSpec) -> Result<()> {
+        // Synchronously clear stale `finished` / `is_playing` before enqueuing the command,
+        // preventing the main loop from observing the previous track's `finished == true`
+        // while the audio thread is still fetching the new stream's first chunk.
+        if let Ok(mut s) = self.state.lock() {
+            s.finished = false;
+            s.is_playing = false;
+            s.is_paused = false;
+            s.elapsed_secs = 0.0;
+            s.duration_secs = spec.duration_secs;
+            s.last_error = None;
+        }
         self.tx
             .send(PlayerCmd::PlayStream(spec))
             .map_err(|_| anyhow!("音频线程已退出"))
@@ -456,6 +467,12 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.finished = false;
+            s.is_playing = false;
+            s.is_paused = false;
+            s.elapsed_secs = 0.0;
+        }
         let _ = self.tx.send(PlayerCmd::Stop);
     }
 
